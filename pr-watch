@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# pr-watch: 监听我(作者)在指定仓库的 PR 状态变化, 变化时发 macOS 通知
+#   通知场景: 达到 N 个 approval / Request changes / Merged / Closed
+#
+# 用法:
+#   pr-watch                 # 检查一次 (默认仓库 www)
+#   pr-watch -r owner/www    # 指定仓库 (可重复, 也可只写仓库名, 如 www)
+#   pr-watch -a 2            # approval 阈值, 默认 2 (>=2 即通知)
+#   pr-watch -n              # dry-run, 只打印不通知、不写状态
+#   pr-watch -h              # 帮助
+#
+# 依赖: gh (已登录), jq
+# 状态文件: ~/.cache/pr-watch/state.json (首次运行只记录, 不通知)
+
+set -euo pipefail
+
+repos=()
+threshold=2
+dry_run=0
+
+usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; }
+
+while getopts "r:a:nh" opt; do
+  case "$opt" in
+    r) repos+=("$OPTARG") ;;
+    a) threshold="$OPTARG" ;;
+    n) dry_run=1 ;;
+    h) usage; exit 0 ;;
+    *) usage; exit 1 ;;
+  esac
+done
+[[ ${#repos[@]} -eq 0 ]] && repos=("www")
+
+for c in gh jq; do
+  command -v "$c" >/dev/null || { echo "错误: 缺少依赖 $c (brew install $c)" >&2; exit 1; }
+done
+
+state_dir="$HOME/.cache/pr-watch"
+state_file="$state_dir/state.json"
+mkdir -p "$state_dir"
+if [[ -f "$state_file" ]]; then
+  first_run=0
+else
+  first_run=1
+fi
+
+notify() { # title message
+  echo "[通知] $1: $2"
+  [[ $dry_run -eq 1 ]] && return 0
+  osascript -e "display notification \"${2//\"/\\\"}\" with title \"${1//\"/\\\"}\"" || true
+}
+
+# 根据 gh pr view 的 JSON 计算状态
+classify() {
+  jq -r --argjson n "$threshold" '
+    if .state == "MERGED" then "MERGED"
+    elif .state == "CLOSED" then "CLOSED"
+    else
+      ([.reviews[] | select(.state | IN("APPROVED","CHANGES_REQUESTED","DISMISSED"))]
+        | group_by(.author.login) | map(max_by(.submittedAt))) as $latest
+      | ([$latest[] | select(.state == "APPROVED")] | length) as $ok
+      | if any($latest[]; .state == "CHANGES_REQUESTED") then "CHANGES_REQUESTED"
+        elif $ok >= $n then "APPROVED(\($ok))"
+        else "PENDING(\($ok))" end
+    end'
+}
+
+label() { # 状态 -> 是否值得通知
+  case "$1" in
+    MERGED|CLOSED|CHANGES_REQUESTED|APPROVED*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+if [[ $first_run -eq 1 ]]; then old='{}'; else old=$(cat "$state_file"); fi
+new='{}'
+
+check_pr() { # nwo number
+  local nwo="$1" num="$2" key="$1#$2" json st prev title url
+  json=$(gh pr view "$num" -R "$nwo" --json state,title,url,reviews)
+  st=$(classify <<<"$json")
+  title=$(jq -r .title <<<"$json")
+  url=$(jq -r .url <<<"$json")
+  prev=$(jq -r --arg k "$key" '.[$k] // ""' <<<"$old")
+  # 已结束的 PR 不再保留状态
+  if [[ "$st" != "MERGED" && "$st" != "CLOSED" ]]; then
+    new=$(jq --arg k "$key" --arg v "$st" '.[$k]=$v' <<<"$new")
+  fi
+  if [[ "$st" != "$prev" && $first_run -eq 0 ]] && label "$st"; then
+    notify "$nwo #$num $st" "$title"
+  fi
+  [[ $dry_run -eq 1 ]] && echo "  $key: ${prev:-<new>} -> $st  $url"
+}
+
+for repo in "${repos[@]}"; do
+  # 只写仓库名时, 在我的 PR 中按仓库名匹配
+  prs=$(gh search prs --author @me --state open --limit 100 --json number,repository \
+    | jq -r --arg r "$repo" '.[]
+        | select(.repository.nameWithOwner == $r or .repository.name == $r)
+        | "\(.repository.nameWithOwner) \(.number)"')
+  while read -r nwo num; do
+    [[ -z "${nwo:-}" ]] && continue
+    check_pr "$nwo" "$num"
+  done <<<"$prs"
+done
+
+# 之前在跟踪、现在不在 open 列表里的 PR: 可能已 merged / closed
+while IFS= read -r key; do
+  [[ -z "$key" ]] && continue
+  jq -e --arg k "$key" 'has($k)' <<<"$new" >/dev/null && continue
+  check_pr "${key%#*}" "${key#*#}"
+done < <(jq -r 'keys[]' <<<"$old")
+
+[[ $dry_run -eq 1 ]] || echo "$new" > "$state_file"
+[[ $first_run -eq 1 ]] && echo "首次运行: 已记录当前状态, 之后的变化才会通知。"
+exit 0
