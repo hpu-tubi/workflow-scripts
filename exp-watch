@@ -1,0 +1,380 @@
+#!/usr/bin/env bash
+# exp-watch: 查看 Statsig 实验 (自己和同事的) 的进行状态和实验结果
+#   默认只看我自己 (git user.name / user.email, 或 EXP_WATCH_ME="名字,邮箱") 进行中 (active) 的实验, 并列出每个实验组 vs Control 的 primary 指标结果
+#
+# 用法:
+#   exp-watch -t web-ott         # 只看带 tag web-ott 的实验 (可重复, 满足任一即可)
+#   exp-watch -T player          # 只看团队 (team) 为 player 的实验 (可重复)
+#   exp-watch -s active          # 按状态过滤, 默认 active; 可选 setup/active/decision_made/abandoned/archived, all=不过滤
+#   exp-watch -u alice           # 看同事 alice 的 (邮箱或名字, 不区分大小写, 子串匹配, 可重复)
+#   exp-watch -A                 # 看所有人的实验 (默认只看我自己的)
+#   exp-watch -g                 # 看已毕业 (decision_made 且已发布某个组) 的实验, 显示发布组 vs Control 的结果
+#   exp-watch -H 2026H2          # 指定半年 (2027H1=2026-07~12, 2026H2=2026-01~06); -g 默认当前半年, all=不限
+#   exp-watch -k firetv          # 实验名包含关键词 (不区分大小写, 可重复, 满足任一即可)
+#   exp-watch -d 30              # 只看最近 30 天内的 (-g 时按决策时间, 否则按最近修改时间)
+#   exp-watch -n 5               # 只显示前 5 个 (已按时间倒序)
+#   (结果末尾会按指标汇总各实验的预估全站影响, 如总的 tvt)
+#   exp-watch -a                 # 结果里同时显示 secondary 指标 (默认只显示 primary)
+#   exp-watch -l                 # 只列实验清单, 不拉结果 (更快)
+#   exp-watch -j                 # 输出实验清单的原始 JSON, 方便再用 jq 处理
+#   exp-watch -h                 # 帮助
+#
+# 配置读取顺序 (不会把 key 复制到别处):
+#   1. 环境变量 STATSIG_CONSOLE_API_KEY (可选 STATSIG_API_VERSION / STATSIG_BASE_URL / STATSIG_TEAM_ID)
+#   2. 配置文件 $STATSIG_CONFIG, 默认 ~/puhuan/databrick-cursor-helper/statsig.yaml
+#      (读取其中 statsig.console_api_key / api_version / base_url / team_id)
+# 依赖: curl, jq
+# 显著性: pValue < adjustedAlpha (多组实验已校正, 没有则用 0.05)。绿=朝期望方向显著, 红=反方向显著。
+
+set -euo pipefail
+
+tags=()
+teams=()
+users=()
+status="active"
+raw=0
+list_only=0
+all_users=0
+graduated=0
+summary_json=0
+keywords=()
+days=0
+half=""
+limit=0
+with_secondary=0
+
+usage() { sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; }
+
+while getopts "t:T:s:u:k:d:n:H:jlaAgSh" opt; do
+  case "$opt" in
+    t) tags+=("$OPTARG") ;;
+    T) teams+=("$OPTARG") ;;
+    s) status="$OPTARG" ;;
+    u) users+=("$OPTARG") ;;
+    j) raw=1 ;;
+    l) list_only=1 ;;
+    a) with_secondary=1 ;;
+    A) all_users=1 ;;
+    S) summary_json=1 ;;
+    k) keywords+=("$OPTARG") ;;
+    d) days="$OPTARG" ;;
+    n) limit="$OPTARG" ;;
+    H) half="$OPTARG" ;;
+    g) graduated=1; status="decision_made" ;;
+    h) usage; exit 0 ;;
+    *) usage; exit 1 ;;
+  esac
+done
+
+# -S: 只把汇总 JSON 写到 fd 3 (供 trackExpProgress 使用), 正常输出丢弃
+if [[ $summary_json -eq 1 ]]; then exec 3>&1 >/dev/null; fi
+
+# 默认只看我自己的: -u 没指定、也没加 -A 时, 用 EXP_WATCH_ME 或 git 配置里的名字/邮箱
+scope="所有人"
+if [[ ${#users[@]} -gt 0 ]]; then
+  scope="${users[*]}"
+elif [[ $all_users -eq 0 ]]; then
+  if [[ -n "${EXP_WATCH_ME:-}" ]]; then
+    IFS=',' read -r -a users <<<"$EXP_WATCH_ME"
+  else
+    for v in "$(git config --global user.email 2>/dev/null || true)" "$(git config --global user.name 2>/dev/null || true)"; do
+      [[ -n "$v" ]] && users+=("$v")
+    done
+  fi
+  if [[ ${#users[@]} -eq 0 ]]; then
+    echo "错误: 无法确定\"我\"是谁。请设置 EXP_WATCH_ME=\"名字,邮箱\" 或配置 git user.name, 或用 -A / -u 指定。" >&2
+    exit 1
+  fi
+  scope="我 (${users[*]})"
+fi
+
+# ---- 半年区间: 7-12 月属于下一年的 H1, 1-6 月属于当年的 H2 ----
+# 2027H1 = 2026-07-01 ~ 2026-12-31;  2026H2 = 2026-01-01 ~ 2026-06-30
+from_ts=0
+to_ts=0
+d_from=""
+d_to=""
+range_note=""
+if [[ -z "$half" && $graduated -eq 1 && "$days" == "0" ]]; then
+  y=$(date +%Y); m=$((10#$(date +%m)))
+  if (( m >= 7 )); then half="$((y + 1))H1"; else half="${y}H2"; fi
+fi
+if [[ -n "$half" && "$half" != "all" ]]; then
+  if [[ ! "$half" =~ ^([0-9]{4})[Hh]([12])$ ]]; then
+    echo "错误: -H 格式应为 2027H1 / 2026H2 / all, 收到: $half" >&2; exit 1
+  fi
+  hy="${BASH_REMATCH[1]}"; hh="${BASH_REMATCH[2]}"
+  if [[ "$hh" == "1" ]]; then d_from="$((hy - 1))-07-01"; d_to="$((hy - 1))-12-31"
+  else d_from="$hy-01-01"; d_to="$hy-06-30"; fi
+  half="$(echo "$half" | tr 'h' 'H')"
+  from_ts=$(date -j -f "%Y-%m-%d %H:%M:%S" "$d_from 00:00:00" +%s)
+  to_ts=$(date -j -f "%Y-%m-%d %H:%M:%S" "$d_to 23:59:59" +%s)
+  range_note=", 区间: $half $d_from ~ $d_to"
+fi
+
+emit_json() { # rows_tsv_file results_jsonl_file
+  jq -R -s --slurpfile res "$2" --arg half "$half" --arg from "$d_from" --arg to "$d_to" --argjson n "$count" '
+    { half: $half, from: $from, to: $to, experiments: $n, results: $res,
+      rows: [ split("\n")[] | select(length > 0) | split("\t")
+              | {exp: .[0], ng: (.[1] | tonumber), metric: .[2], impact: (.[3] | tonumber),
+                 p: (.[4] | tonumber), alpha: (.[5] | tonumber)} ] }' "$1" >&3
+}
+
+for c in curl jq; do
+  command -v "$c" >/dev/null || { echo "错误: 缺少依赖 $c (brew install $c)" >&2; exit 1; }
+done
+# 从 yaml 里读 statsig 下的某个 key (简单的两层结构, 不依赖 yq)
+yaml_get() { # file key
+  awk -v k="$2" '
+    /^statsig:[[:space:]]*$/ {in_s=1; next}
+    /^[^[:space:]]/ {in_s=0}
+    in_s && $1 == k":" {
+      sub(/^[[:space:]]*[^:]+:[[:space:]]*/, ""); sub(/[[:space:]]+#.*$/, "")
+      gsub(/^["\x27]|["\x27]$/, ""); print; exit
+    }' "$1"
+}
+
+config_file="${STATSIG_CONFIG:-$HOME/puhuan/databrick-cursor-helper/statsig.yaml}"
+api_key="${STATSIG_CONSOLE_API_KEY:-}"
+api_version="${STATSIG_API_VERSION:-}"
+base_url="${STATSIG_BASE_URL:-}"
+team_id="${STATSIG_TEAM_ID:-}"
+if [[ -f "$config_file" ]]; then
+  [[ -z "$api_key" ]]     && api_key=$(yaml_get "$config_file" console_api_key)
+  [[ -z "$api_version" ]] && api_version=$(yaml_get "$config_file" api_version)
+  [[ -z "$base_url" ]]    && base_url=$(yaml_get "$config_file" base_url)
+  [[ -z "$team_id" ]]     && team_id=$(yaml_get "$config_file" team_id)
+fi
+if [[ -z "$api_key" ]]; then
+  echo "错误: 没找到 Statsig Console API Key。设置 STATSIG_CONSOLE_API_KEY, 或检查配置文件: $config_file" >&2
+  exit 1
+fi
+api_version="${api_version:-20240601}"
+base_url="${base_url:-https://statsigapi.net}"
+
+api="$base_url/console/v1"
+
+# 分页拉取全部实验, 合并成一个 JSON 数组
+pages_file=$(mktemp)
+trap 'rm -f "$pages_file"' EXIT
+url="$api/experiments?limit=100&page=1${team_id:+&teamID=$team_id}"
+while [[ -n "$url" ]]; do
+  resp=$(curl -fsS -H "STATSIG-API-KEY: $api_key" -H "STATSIG-API-VERSION: $api_version" "$url") || {
+    echo "错误: 请求 Statsig 失败: $url" >&2; exit 1; }
+  jq -c '.data // []' <<<"$resp" >>"$pages_file"
+  next=$(jq -r '.pagination.nextPage // empty' <<<"$resp")
+  if [[ -z "$next" ]]; then
+    url=""
+  elif [[ "$next" == http* ]]; then
+    url="$next"
+  else
+    url="$base_url$next"
+  fi
+done
+
+all=$(jq -s 'add // []' "$pages_file")
+
+# 把 bash 数组转成 JSON 数组传给 jq
+to_json() { if [[ $# -eq 0 ]]; then echo '[]'; else printf '%s\n' "$@" | jq -R . | jq -s .; fi; }
+tags_json=$(to_json ${tags[@]+"${tags[@]}"})
+teams_json=$(to_json ${teams[@]+"${teams[@]}"})
+users_json=$(to_json ${users[@]+"${users[@]}"})
+keywords_json=$(to_json ${keywords[@]+"${keywords[@]}"})
+
+filtered=$(jq \
+  --argjson tags "$tags_json" --argjson teams "$teams_json" \
+  --argjson users "$users_json" --arg status "$status" --argjson grad "$graduated" \
+  --argjson kws "$keywords_json" --argjson days "$days" --argjson from "$from_ts" --argjson to "$to_ts" --argjson limit "$limit" --argjson now "$(date +%s)" '
+  def lc: ascii_downcase;
+  [ .[]
+    | select($status == "all" or ((.status // "") | lc) == ($status | lc))
+    | select($grad == 0 or .launchedGroupID != null)
+    | select(($kws | length) == 0 or (((.name // .id // "") | lc) as $n | any($kws[]; . as $k | $n | contains($k | lc))))
+    | select($from == 0 or ((((if $grad == 1 then .decisionTime else .lastModifiedTime end) // 0) / 1000) as $t | $t >= $from and $t <= $to))
+    | select($days == 0 or (((if $grad == 1 then .decisionTime else .lastModifiedTime end) // 0) / 1000) >= ($now - $days * 86400))
+    | select(($tags  | length) == 0 or ((.tags // []) as $t | any($tags[]; . as $x | $t | map(lc) | index($x | lc))))
+    | select(($teams | length) == 0 or
+             (((.team // "") | lc) as $tm | any($teams[]; (. | lc) == $tm)))
+    | select(($users | length) == 0 or
+             ((((.creatorEmail // "") + " " + (.creatorName // "")) | lc) as $c
+              | any($users[]; . as $u | $c | contains($u | lc))))
+  ] | sort_by(if $grad == 1 then (.decisionTime // 0) else (.lastModifiedTime // 0) end) | reverse
+    | if $limit > 0 then .[:$limit] else . end
+' <<<"$all")
+
+if [[ $raw -eq 1 ]]; then
+  echo "$filtered"
+  exit 0
+fi
+
+count=$(jq 'length' <<<"$filtered")
+if [[ "$count" -eq 0 ]]; then
+  if [[ $summary_json -eq 1 ]]; then emit_json /dev/null /dev/null; fi
+  echo "没有符合条件的实验 (状态=$status, 范围: $scope$range_note)。"
+  exit 0
+fi
+
+# ---- 只列清单 ----
+if [[ $list_only -eq 1 ]]; then
+  echo "共 $count 个实验 (状态=$status, 范围: $scope$range_note):"
+  echo
+  jq -r '
+    def ts: if . == null then "-" else ((. / 1000) | floor | strftime("%Y-%m-%d")) end;
+    .[] |
+    [ (.status // "-"),
+      (.name // .id // "-"),
+      (.creatorName // .creatorEmail // "-"),
+      ((.tags // []) | join(",") | if . == "" then "-" else . end),
+      (.team // "-"),
+      (.startTime | ts),
+      (.lastModifiedTime | ts)
+    ] | @tsv
+  ' <<<"$filtered" \
+    | { printf '状态\t实验\t创建人\ttags\t团队\t开始\t最近修改\n'; cat; } \
+    | column -t -s $'\t'
+  exit 0
+fi
+
+# ---- 拉取结果: 每个实验的每个非 Control 组, 一次 pulse_results, 并行 ----
+work=$(mktemp -d)
+trap 'rm -rf "$work" "$pages_file"' EXIT
+curl_cfg="$work/curl.cfg"
+( umask 077
+  {
+    echo "header = \"STATSIG-API-KEY: $api_key\""
+    echo "header = \"STATSIG-API-VERSION: $api_version\""
+  } >"$curl_cfg" )
+
+jobs_file="$work/jobs.tsv"
+jq -r '.[] | . as $e | (.controlGroupID // (.groups[]? | select(.name|ascii_downcase=="control") | .id)) as $c
+  | .groups[]? | select(.id != $c) | select($e.status != "decision_made" or $e.launchedGroupID == null or .id == $e.launchedGroupID)
+  | [$e.id, .id, $c] | @tsv' <<<"$filtered" >"$jobs_file"
+
+while IFS=$'\t' read -r eid gid cid; do
+  [[ -z "$cid" ]] && continue
+  {
+    echo "url = \"$api/experiments/$eid/pulse_results?test=$gid&control=$cid${team_id:+&teamID=$team_id}\""
+    echo "output = \"$work/$eid.$gid.json\""
+  } >>"$work/jobs.cfg"
+done <"$jobs_file"
+
+if [[ -f "$work/jobs.cfg" ]]; then
+  # 失败的请求 (实验刚开始还没有结果等) 不写文件, 后面显示"暂无结果"
+  curl -sS --fail --parallel --parallel-max 6 -K "$curl_cfg" -K "$work/jobs.cfg" 2>/dev/null || true
+fi
+
+# ---- 输出 ----
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  G=$'\033[32m'; R=$'\033[31m'; D=$'\033[2m'; B=$'\033[1m'; N=$'\033[0m'
+else
+  G=""; R=""; D=""; B=""; N=""
+fi
+
+summary_file="$work/summary.tsv"
+results_file="$work/results.jsonl"
+: >"$summary_file"
+: >"$results_file"
+echo "共 $count 个实验 (状态=$status, 范围: $scope$range_note), 结果为各组 vs Control:"
+
+while IFS= read -r exp; do
+  eid=$(jq -r '.id' <<<"$exp")
+  header=$(jq -r '
+    def ts: if . == null then "-" else ((. / 1000) | floor | strftime("%Y-%m-%d")) end;
+    . as $e
+    | (if .launchedGroupID != null then " 已发布: " + ((.groups // [] | map(select(.id == $e.launchedGroupID)) | .[0].name) // "?") else "" end) as $l
+    | "\(.name // .id)  [\(.status // "-")\($l)] \(.creatorName // .creatorEmail // "-") · 开始 \(.startTime | ts)"
+    + (if .decisionTime != null and .status == "decision_made" then " · 决策 \(.decisionTime | ts)" else "" end)
+    + (if ((.tags // []) | length) > 0 then " · \((.tags // []) | join(","))" else "" end)' <<<"$exp")
+  echo
+  echo "${B}● $header${N}"
+
+  groups=$(jq -r --arg c "$(jq -r '.controlGroupID // ""' <<<"$exp")" \
+    '. as $e | .groups[]? | select(.id != $c and (.name|ascii_downcase) != "control")
+     | select($e.status != "decision_made" or $e.launchedGroupID == null or .id == $e.launchedGroupID)
+     | [.id, .name] | @tsv' <<<"$exp")
+  if [[ -z "$groups" ]]; then
+    echo "  ${D}(没有对照组信息, 无法取结果)${N}"
+    continue
+  fi
+
+  ngroups=$(printf '%s\n' "$groups" | grep -c . || true)
+  while IFS=$'\t' read -r gid gname; do
+    f="$work/$eid.$gid.json"
+    if [[ ! -s "$f" ]] || ! jq -e '(.data.primaryMetrics // []) | length > 0' "$f" >/dev/null 2>&1; then
+      echo "  ${D}$gname vs Control: 暂无结果${N}"
+      continue
+    fi
+    jq -r --arg g "$G" --arg r "$R" --arg d "$D" --arg n "$N" --arg gname "$gname" \
+      --argjson sec "$with_secondary" '
+      def r2: (. * 100 | round) / 100;
+      def r3: (. * 1000 | round) / 1000;
+      def pct: if . == null then "-" elif (. > 1000000 or . < -1000000) then "n/a" else ((if . >= 0 then "+" else "" end) + (r2 | tostring) + "%") end;
+      def verdict:
+        (.adjustedAlpha // 0.05) as $a
+        | if .pValue == null or .percentChange == null then "\($d)-\($n)"
+          elif (.controlMean // 0) == 0 then "\($d)对照组为 0, 不可比\($n)"
+          elif .pValue < $a then
+            (if .percentChange > 0 then "▲ 显著上升" else "▼ 显著下降" end) as $t
+            | (if (.directionality // "") == "" then ""
+               elif ((.percentChange > 0) == (.directionality == "increase")) then $g else $r end) as $c
+            | (if ((.percentConfidenceInterval.lower // 0) <= 0 and (.percentConfidenceInterval.upper // 0) >= 0) then " (置信区间含 0, 谨慎)" else "" end) as $w
+            | "\($c)\($t)\($w)\($n)"
+          elif .pValue < 0.05 then "\($d)不显著 (多组校正后 α=\($a | r3))\($n)"
+          else "\($d)不显著\($n)" end;
+      .data as $d0
+      | (($d0.primaryMetrics // []) | map(. + {kind: "primary"})) as $p
+      | (if $sec == 1 then (($d0.secondaryMetrics // []) | map(. + {kind: "secondary"})) else [] end) as $s
+      | "  \($gname) vs Control  (\($p[0].testUnits // "-") / \($p[0].controlUnits // "-") 用户, 数据截至 \($d0.ds // "-"))",
+        ( ($p + $s)[]
+          | "    \(if .kind == "secondary" then "· " else "" end)\(.metricName // .metricID)\t\(.percentChange | pct)\t[\(.percentConfidenceInterval.lower | pct), \(.percentConfidenceInterval.upper | pct)]\tp=\(.pValue | if . == null then "-" else r3 end)\t\(verdict)" )
+      ' "$f" \
+      | { IFS= read -r line1; echo "$line1"; column -t -s $'\t'; }
+    # 记录完整结果 (供 trackExpProgress 使用): 每个实验组一行 JSON
+    jq -c --arg e "$eid" --arg g "$gid" --arg gn "$gname" --argjson st "$(jq '.startTime // null' <<<"$exp")" \
+      --arg status "$(jq -r '.status // ""' <<<"$exp")" '
+      {exp: $e, status: $status, start: $st, group: $g, groupName: $gn, ds: .data.ds,
+       testUnits: ([.data.primaryMetrics[].testUnits | select(. != null)] | max),
+       controlUnits: ([.data.primaryMetrics[].controlUnits | select(. != null)] | max),
+       metrics: [.data.primaryMetrics[] | {name: (.metricName // .metricID), pct: .percentChange,
+                 lo: .percentConfidenceInterval.lower, hi: .percentConfidenceInterval.upper,
+                 p: .pValue, alpha: (.adjustedAlpha // 0.05), dir: .directionality,
+                 impact: .projectedRelativeToplineImpact, controlMean: .controlMean}]}' \
+      "$f" >>"$results_file" 2>/dev/null || true
+    # 记录进汇总: 实验, 组数, 指标, 预估全站影响, p, α
+    jq -r --arg e "$eid" --arg ng "$ngroups" '.data.primaryMetrics[]?
+      | select(.projectedRelativeToplineImpact != null)
+      | [$e, $ng, (.metricName // .metricID), .projectedRelativeToplineImpact, (.pValue // 1), (.adjustedAlpha // 0.05)] | @tsv' \
+      "$f" >>"$summary_file" 2>/dev/null || true
+  done <<<"$groups"
+done < <(jq -c '.[]' <<<"$filtered")
+
+if [[ $summary_json -eq 1 ]]; then emit_json "$summary_file" "$results_file"; fi
+
+# ---- 汇总: 各指标预估全站影响 (projectedRelativeToplineImpact, 已是百分比单位) 的合计 ----
+# 毕业实验每个只有一个发布组; 其他模式下只统计只有 1 个实验组的实验, 避免多个组重复累加
+if [[ -s "$summary_file" ]]; then
+  echo
+  echo "${B}═ 汇总${N}  (预估对全站指标的影响 projectedRelativeToplineImpact 之和)"
+  summary_out=$(jq -R -s -r --argjson grad "$graduated" '
+    # projectedRelativeToplineImpact 本身已是百分比单位 (0.294 = +0.294%), 不能再乘 100
+    def pct: (. * 1000 | round) / 1000 | (if . >= 0 then "+" else "" end) + tostring + "%";
+    [ split("\n")[] | select(length > 0) | split("\t")
+      | {exp: .[0], ng: (.[1] | tonumber), metric: .[2], impact: (.[3] | tonumber), p: (.[4] | tonumber), alpha: (.[5] | tonumber)} ] as $rows
+    | ($rows | map(select($grad == 1 or .ng == 1))) as $use
+    | ($rows | map(select($grad == 0 and .ng > 1) | .exp) | unique | length) as $skipped
+    | ($use | group_by(.metric)
+       | map({m: .[0].metric, n: length,
+              sum: (map(.impact) | add),
+              adj: (map(.impact * (1 - .p)) | add),
+              sig: (map(select(.p < .alpha) | .impact) | add // 0),
+              nsig: (map(select(.p < .alpha)) | length),
+              top: (max_by(.impact | fabs) | "\(.exp) \(.impact | pct)")})
+       | sort_by(.m)) as $g
+    | (["指标", "实验数", "合计", "调整后 Σ×(1-p)", "仅显著 (p<α)"] | @tsv),
+      ($g[] | [.m, (.n | tostring), (.sum | pct), (.adj | pct), "\(.sig | pct) (\(.nsig) 个)"] | @tsv),
+      ($g[] | "\t· \(.m) 最大单项: \(.top)"),
+      (if $skipped > 0 then "\t注: \($skipped) 个多实验组的实验未计入 (用 -g 看毕业实验可避免)" else empty end)
+  ' "$summary_file")
+  grep -v $'^\t' <<<"$summary_out" | column -t -s $'\t'
+  grep $'^\t' <<<"$summary_out" | sed $'s/^\t/  /' || true
+fi

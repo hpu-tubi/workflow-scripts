@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# trackExpProgress: 记录我进行中 (active) 实验的结果进度, 并和上一次记录对比变化
+#   每次运行: 查询我所有进行中的实验 (各实验组 vs Control 的 primary 指标), 显示当前结果和较上次的变化,
+#   然后追加一条快照。重点提示: 新转为显著 / 不再显著 / 已离开进行中 (结束或毕业) / 新开始的实验。
+#
+# 用法 (通过 hp-ninjia 调用):
+#   hp-ninjia trackExpProgress            # 查询、对比上次、并记录一条快照
+#   hp-ninjia trackExpProgress -k firetv  # 只看实验名含关键词的 (可重复); 注意只对这些实验记录
+#   hp-ninjia trackExpProgress -n         # 只查看, 不写记录
+#   hp-ninjia trackExpProgress -l         # 列出历史记录 (不查询 Statsig)
+#   hp-ninjia trackExpProgress -h         # 帮助
+#
+# 显著: pValue < adjustedAlpha (多组实验已校正)。绿=朝期望方向显著, 红=反方向显著。
+# 记录文件: ~/.local/share/hp-ninjia/progress.jsonl (每次运行追加一行, 目录可用 TRACK_DIR 改)
+# 与 trackExpGraduate 的区别: 这里看进行中实验的结果走势; 毕业实验的成绩汇总用 trackExpGraduate。
+# 依赖: jq, exp-watch (同目录)
+
+set -euo pipefail
+
+src="${BASH_SOURCE[0]}"
+while [[ -L "$src" ]]; do
+  dir=$(cd -P "$(dirname "$src")" && pwd)
+  src=$(readlink "$src")
+  [[ "$src" != /* ]] && src="$dir/$src"
+done
+script_dir=$(cd -P "$(dirname "$src")" && pwd)
+
+keywords=()
+record=1
+list_only=0
+
+usage() { sed -n '2,16p' "$src" | sed 's/^# \{0,1\}//'; }
+
+while getopts "k:nlh" opt; do
+  case "$opt" in
+    k) keywords+=("$OPTARG") ;;
+    n) record=0 ;;
+    l) list_only=1 ;;
+    h) usage; exit 0 ;;
+    *) usage; exit 1 ;;
+  esac
+done
+
+command -v jq >/dev/null || { echo "错误: 缺少依赖 jq (brew install jq)" >&2; exit 1; }
+
+hist_file="${TRACK_DIR:-$HOME/.local/share/hp-ninjia}/progress.jsonl"
+hist_dir=$(dirname "$hist_file")
+
+# ---- 只看历史 ----
+if [[ $list_only -eq 1 ]]; then
+  [[ -s "$hist_file" ]] || { echo "还没有记录 ($hist_file)。"; exit 0; }
+  jq -r '[.time, "\(.experiments | length) 个进行中实验",
+          "显著 \([.experiments[] | .groups[] | .metrics[] | select(.sig)] | length) 项"] | @tsv' "$hist_file" \
+    | column -t -s $'\t'
+  exit 0
+fi
+
+# ---- 查询 ----
+exp_args=(-S)
+for k in ${keywords[@]+"${keywords[@]}"}; do exp_args+=(-k "$k"); done
+data=$("$script_dir/exp-watch" "${exp_args[@]}") || { echo "错误: 查询 Statsig 失败" >&2; exit 1; }
+[[ -n "$data" ]] || { echo "错误: 没有拿到数据" >&2; exit 1; }
+
+now_ts=$(date +%s)
+now_str=$(date '+%Y-%m-%d %H:%M')
+
+# ---- 当前快照: 按实验 -> 组 -> 指标 ----
+cur=$(jq -c --arg t "$now_str" '
+  { time: $t,
+    experiments: ( .results | group_by(.exp) | map({
+      exp: .[0].exp, start: .[0].start,
+      groups: map({ name: .groupName, ds: .ds, testUnits: .testUnits, controlUnits: .controlUnits,
+        metrics: (.metrics | map({ name, pct, lo, hi, p, alpha, dir,
+                                    sig: (.p != null and .p < .alpha) })) }) })) }' <<<"$data")
+
+# ---- 上一次记录 ----
+prev="null"
+if [[ -s "$hist_file" ]]; then
+  prev=$(tail -1 "$hist_file")
+  [[ -n "$prev" ]] || prev="null"
+fi
+
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  G=$'\033[32m'; R=$'\033[31m'; Y=$'\033[33m'; D=$'\033[2m'; B=$'\033[1m'; N=$'\033[0m'
+else
+  G=""; R=""; Y=""; D=""; B=""; N=""
+fi
+
+n_exp=$(jq '.experiments | length' <<<"$cur")
+echo "${B}📊 进行中实验进度${N}  (我的 $n_exp 个, $now_str)"
+if [[ "$prev" != "null" ]]; then
+  echo "${D}对比上次记录: $(jq -r '.time' <<<"$prev")${N}"
+else
+  echo "${D}这是第一条记录, 没有可对比的上次数据。${N}"
+fi
+
+if [[ "$n_exp" -eq 0 ]]; then
+  echo
+  echo "当前没有进行中的实验。"
+fi
+
+# ---- 逐个实验输出 ----
+while IFS= read -r e; do
+  [[ -z "$e" ]] && continue
+  prev_e=$(jq -c --argjson e "$e" '(.experiments // []) | map(select(.exp == $e.exp)) | .[0] // null' <<<"$prev")
+  header=$(jq -r --argjson now "$now_ts" '
+    "\(.exp)" + (if .start != null then "  · 第 \((($now - (.start / 1000)) / 86400 | floor) + 1) 天" else "" end)' <<<"$e")
+  tag=""
+  [[ "$prev" != "null" && "$prev_e" == "null" ]] && tag="  ${Y}🆕 新开始${N}"
+  echo
+  echo "${B}● $header${N}$tag"
+
+  ngroups=$(jq '.groups | length' <<<"$e")
+  for ((gi = 0; gi < ngroups; gi++)); do
+    g=$(jq -c ".groups[$gi]" <<<"$e")
+    gname=$(jq -r '.name' <<<"$g")
+    prev_g=$(jq -c --arg n "$gname" '(.groups // []) | map(select(.name == $n)) | .[0] // null' <<<"$prev_e")
+
+    jq -r --argjson pg "$prev_g" '
+      def f($x): if $x == null then "-" else ($x | tostring) end;
+      "  \(.name) vs Control  (\(f(.testUnits)) / \(f(.controlUnits)) 用户, 数据截至 \(.ds // "-"))"
+      + (if $pg != null and $pg.testUnits != null and .testUnits != null
+         then "  较上次 +\(.testUnits - $pg.testUnits) 用户" else "" end)' <<<"$g"
+
+    jq -r --argjson pg "$prev_g" --argjson hasprev "$([[ "$prev" != "null" ]] && echo true || echo false)" --arg G "$G" --arg R "$R" --arg D "$D" --arg Y "$Y" --arg N "$N" '
+      def r2: (. * 100 | round) / 100;
+      def r3: (. * 1000 | round) / 1000;
+      def sg: if . >= 0 then "+\(.)" else "\(.)" end;
+      def pct: if . == null then "-" else (r2 | sg) + "%" end;
+      .metrics[] as $m
+      | ($pg.metrics // [] | map(select(.name == $m.name)) | .[0]) as $pm
+      | (if $m.p == null or $m.pct == null then "\($D)-\($N)"
+         elif $m.sig then
+           ((if $m.pct > 0 then "▲ 显著上升" else "▼ 显著下降" end) as $t
+            | (if ($m.dir // "") == "" then ""
+               elif (($m.pct > 0) == ($m.dir == "increase")) then $G else $R end) as $c
+            | "\($c)\($t)\($N)")
+         else "\($D)不显著\($N)" end) as $verdict
+      | (if $pm == null then (if $hasprev then "\($D)新\($N)" else "" end)
+         elif $m.pct == null or $pm.pct == null or $m.p == null or $pm.p == null then ""
+         else "Δ\((($m.pct - $pm.pct) | r2 | sg))% · p \((($m.p - $pm.p) | r3 | sg))"
+              + (if ($m.sig == true) and ($pm.sig != true) then "  \($Y)🆕 转为显著\($N)"
+                 elif ($m.sig != true) and ($pm.sig == true) then "  \($Y)⚠ 不再显著\($N)" else "" end)
+         end) as $delta
+      | "    \($m.name)\t\($m.pct | pct)\t[\($m.lo | pct), \($m.hi | pct)]\tp=\($m.p | if . == null then "-" else r3 end)\t\($verdict)\t\($delta)"' <<<"$g" \
+      | column -t -s $'\t'
+  done
+done < <(jq -c '.experiments[]' <<<"$cur")
+
+# ---- 较上次的变化汇总 ----
+if [[ "$prev" != "null" ]]; then
+  changes=$(jq -r --argjson prev "$prev" '
+    . as $cur
+    | ($prev.experiments | map(.exp)) as $pe
+    | ($cur.experiments | map(.exp)) as $ce
+    | (($pe - $ce) | map("  · 已离开进行中 (结束/毕业): \(.)  → hp-ninjia exp -s all -k \(.)")) as $left
+    | (($ce - $pe) | map("  · 新开始: \(.)")) as $new
+    | [ $cur.experiments[] as $e | $e.groups[] as $g | $g.metrics[] as $m
+        | ($prev.experiments | map(select(.exp == $e.exp)) | .[0].groups // [] | map(select(.name == $g.name)) | .[0].metrics // []
+           | map(select(.name == $m.name)) | .[0]) as $pm
+        | select($pm != null)
+        | if $m.sig and ($pm.sig | not) then "  · 🆕 转为显著: \($e.exp) / \($g.name) / \($m.name)"
+          elif ($m.sig | not) and $pm.sig then "  · ⚠ 不再显著: \($e.exp) / \($g.name) / \($m.name)"
+          else empty end ] as $sigchg
+    | ($sigchg + $left + $new) | .[]' <<<"$cur")
+  echo
+  echo "${B}═ 较上次的变化${N}"
+  if [[ -n "$changes" ]]; then echo "$changes"; else echo "  没有显著性变化，也没有实验开始或结束。"; fi
+fi
+
+# ---- 记录 ----
+echo
+if [[ $record -eq 1 ]]; then
+  mkdir -p "$hist_dir"
+  echo "$cur" >>"$hist_file"
+  echo "${D}已记录 → $hist_file${N}"
+else
+  echo "${D}(-n: 未写入记录)${N}"
+fi

@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# hp-ninjia: 工作流工具入口 — 默认一键删除当前所在 repo 里所有以 patch / release 开头的本地分支,
+#            并可转发子命令 watch (PR 监听) / exp (Statsig 实验). 详见 README.md
+#
+# 用法:
+#   hp-ninjia          # 列出匹配分支, 确认后删除
+#   hp-ninjia -y       # 跳过确认直接删除
+#   hp-ninjia -n       # dry-run, 只列出不删除
+#   hp-ninjia watch .. # 监听我的 PR 状态 (转发给 pr-watch, 参数见 hp-ninjia watch -h)
+#   hp-ninjia exp ..   # 查看 statsig 实验 (我和同事的, 转发给 exp-watch, 参数见 hp-ninjia exp -h)
+#   hp-ninjia trackExpProgress .. # 记录我进行中实验的结果进度, 对比上次的变化 (参数见 -h)
+#   hp-ninjia trackExpGraduate .. # 记录当前 half 毕业实验的成绩汇总, 对照目标看进度 (参数见 -h)
+#   hp-ninjia -h       # 帮助
+
+set -euo pipefail
+
+# 解析符号链接, 找到脚本真实所在目录 (通过 symlink 放进 PATH 时也能找到 pr-watch)
+src="${BASH_SOURCE[0]}"
+while [[ -L "$src" ]]; do
+  dir=$(cd -P "$(dirname "$src")" && pwd)
+  src=$(readlink "$src")
+  [[ "$src" != /* ]] && src="$dir/$src"
+done
+script_dir=$(cd -P "$(dirname "$src")" && pwd)
+
+if [[ "${1:-}" == "watch" ]]; then
+  shift
+  exec "$script_dir/pr-watch" "$@"
+fi
+
+if [[ "${1:-}" == "trackExpGraduate" ]]; then
+  shift
+  exec "$script_dir/track-exp-graduate" "$@"
+fi
+
+if [[ "${1:-}" == "trackExpProgress" ]]; then
+  shift
+  exec "$script_dir/track-exp-progress" "$@"
+fi
+
+if [[ "${1:-}" == "exp" ]]; then
+  shift
+  exec "$script_dir/exp-watch" "$@"
+fi
+
+assume_yes=0
+dry_run=0
+
+usage() {
+  sed -n '2,13p' "$src" | sed 's/^# \{0,1\}//'
+}
+
+while getopts "ynh" opt; do
+  case "$opt" in
+    y) assume_yes=1 ;;
+    n) dry_run=1 ;;
+    h) usage; exit 0 ;;
+    *) usage; exit 1 ;;
+  esac
+done
+
+if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  echo "错误: 当前目录不是 git 仓库: $PWD" >&2
+  exit 1
+fi
+
+current=$(git symbolic-ref --short -q HEAD || true)
+
+branches=()
+skipped=""
+while IFS= read -r b; do
+  [[ -z "$b" ]] && continue
+  case "$b" in
+    patch*|release*) ;;
+    *) continue ;;
+  esac
+  if [[ "$b" == "$current" ]]; then
+    skipped="$b"
+    continue
+  fi
+  branches+=("$b")
+done < <(git for-each-ref --format='%(refname:lstrip=2)' refs/heads)
+
+if [[ -n "$skipped" ]]; then
+  echo "跳过当前所在分支: $skipped"
+fi
+
+if [[ ${#branches[@]} -eq 0 ]]; then
+  echo "没有需要删除的 patch*/release* 分支。"
+  exit 0
+fi
+
+echo "仓库: $(git rev-parse --show-toplevel)"
+echo "将删除以下 ${#branches[@]} 个本地分支:"
+printf '  - %s\n' "${branches[@]}"
+
+if [[ $dry_run -eq 1 ]]; then
+  echo "(dry-run, 未执行删除)"
+  exit 0
+fi
+
+if [[ $assume_yes -ne 1 ]]; then
+  read -r -p "确认删除? [y/N] " ans
+  [[ "$ans" =~ ^[Yy]$ ]] || { echo "已取消。"; exit 0; }
+fi
+
+failed=()
+for b in "${branches[@]}"; do
+  git branch -D "$b" || failed+=("$b")
+done
+
+if [[ ${#failed[@]} -gt 0 ]]; then
+  echo "以下 ${#failed[@]} 个分支删除失败 (可能被其他 worktree 占用, 用 git worktree list 查看):" >&2
+  printf '  - %s\n' "${failed[@]}" >&2
+  exit 1
+fi
+echo "完成。"
