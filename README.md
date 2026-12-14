@@ -7,11 +7,12 @@
 | `hp-ninjia` | 清理本地 `patch*` / `release*` 分支 |
 | `hp-ninjia watch ..` | 监听我的 PR 状态 (转发给 `pr-watch`) |
 | `hp-ninjia exp ..` | 查看 Statsig 实验和结果 (转发给 `exp-watch`) |
-| `hp-ninjia trackExpProgress ..` | 记录当前 half 毕业实验的预估全站影响，对照目标看进度 (转发给 `track-exp-progress`) |
+| `hp-ninjia trackExpProgress ..` | 记录我**进行中**实验的结果进度，对比上次的变化 (转发给 `track-exp-progress`) |
+| `hp-ninjia trackExpGraduate ..` | 记录当前 half **毕业**实验的成绩汇总，对照目标看进度 (转发给 `track-exp-graduate`) |
 
 ## 安装
 
-`hp-ninjia` 通过软链接放进 PATH，`pr-watch` / `exp-watch` / `track-exp-progress` 必须和它在同一目录，不要单独移走：
+`hp-ninjia` 通过软链接放进 PATH，`pr-watch` / `exp-watch` / `track-exp-progress` / `track-exp-graduate` 必须和它在同一目录，不要单独移走：
 
 ```bash
 sudo ln -s /Users/hpu/puhuan/workflow-scripts/hp-ninjia /usr/local/bin/hp-ninjia
@@ -140,7 +141,37 @@ tvt                 9       +0.428%  +0.42%          +0.37% (3 个)
 - 每次运行都会分页拉取完整的实验列表，列清单也要 20–30 秒；全量拉结果约 40 秒。用 `-u` / `-k` / `-n` 缩小范围会快一些。
 - 结果请求并行度为 6，避免触发 Statsig Console API 限流。
 
-## hp-ninjia trackExpProgress: 半年目标进度
+## hp-ninjia trackExpProgress: 进行中实验的结果进度
+
+查询我**进行中 (active)** 的实验，显示每个实验组 vs Control 的 primary 指标，并和**上一次记录**对比变化，然后追加一条快照。适合每天跑一次，看实验结果走势和有没有出现值得关注的变化。
+
+```
+● webott_firetv_hls_high_chrome_version_build_v0  · 第 6 天
+  Test vs Control  (152727 / 152387 用户, 数据截至 2026-12-14)  较上次 +62727 用户
+    tvt                +0.42%  [-0.39%, +1.22%]  p=0.312  不显著  Δ+0.32% · p -0.588
+    revenue_unbudgeted ...                                  ⚠ 不再显著
+
+═ 较上次的变化
+  · 🆕 转为显著: <实验> / <组> / <指标>
+  · ⚠ 不再显著: ...
+  · 已离开进行中 (结束/毕业): <实验>  → hp-ninjia exp -s all -k <实验>
+  · 新开始: <实验>
+```
+
+```bash
+hp-ninjia trackExpProgress              # 查询、对比上次、并记录
+hp-ninjia trackExpProgress -k firetv    # 只看名字含关键词的 (注意: 只会对这些实验记录)
+hp-ninjia trackExpProgress -n           # 只查看, 不写记录
+hp-ninjia trackExpProgress -l           # 查看历史记录
+```
+
+- 每个实验显示运行天数、两组用户数及较上次的增量；每个指标显示变化百分比、置信区间、p 值，以及较上次的 Δ（变化百分比的差、p 值的差）。
+- 显著性按 `pValue < adjustedAlpha` 判断，绿色 = 朝期望方向显著，红色 = 反方向显著。
+- 变化汇总会列出：**新转为显著**、**不再显著**、**已离开进行中**（结束或毕业，需要去看结论）、**新开始**。
+- 记录追加到 `~/.local/share/hp-ninjia/progress.jsonl`（目录可用 `TRACK_DIR` 改），每次一行，包含每个实验、实验组、指标的结果。上一次记录用来做对比，所以相邻两次的间隔决定了"较上次"的含义。
+- 刚开始、还没有数据的实验指标显示为 `-`，不参与对比。
+
+## hp-ninjia trackExpGraduate: 半年毕业成绩与目标进度
 
 汇总**我当前半年 (half) 毕业实验**的预估全站影响 (`projectedRelativeToplineImpact`，百分比单位)，对照每个半年的目标显示进度，并记录一条快照。数据来自 `hp-ninjia exp -g`，半年规则见上文。
 
@@ -155,14 +186,14 @@ tvt                 9       +0.428%  +0.42%          +0.37% (3 个)
 ```
 
 ```bash
-hp-ninjia trackExpProgress              # 查询当前半年, 显示进度并记录
-hp-ninjia trackExpProgress -H 2026H2    # 指定半年
-hp-ninjia trackExpProgress -t 0.5 -r 0.5  # 目标 (%), 默认 tvt 0.5 / revenue_unbudgeted 0.5
-hp-ninjia trackExpProgress -n           # 只看进度, 不写记录
-hp-ninjia trackExpProgress -l           # 查看历史记录 (可加 -H)
+hp-ninjia trackExpGraduate              # 查询当前半年, 显示进度并记录
+hp-ninjia trackExpGraduate -H 2026H2    # 指定半年
+hp-ninjia trackExpGraduate -t 0.5 -r 0.5  # 目标 (%), 默认 tvt 0.5 / revenue_unbudgeted 0.5
+hp-ninjia trackExpGraduate -n           # 只看进度, 不写记录
+hp-ninjia trackExpGraduate -l           # 查看历史记录 (可加 -H)
 ```
 
 - **进度**按"合计"计算 (各毕业实验直接相加，不论是否显著，与 `exp` 汇总口径一致)；"调整后"和"仅显著"只做参考。达到目标显示 `✅ 已达成`。
 - **目标默认值**可用环境变量 `TRACK_GOAL_TVT` / `TRACK_GOAL_REVENUE` 修改。
-- **记录**追加到 `~/.local/share/hp-ninjia/progress.jsonl`（可用 `TRACK_HISTORY` 改位置），每次一行，包含时间、半年、目标、各指标合计 / 调整后 / 仅显著，以及每个毕业实验的贡献。下次运行会对比上一条同半年的记录，显示变化和新增毕业实验数。
+- **记录**追加到 `~/.local/share/hp-ninjia/graduate.jsonl`（目录可用 `TRACK_DIR` 改），每次一行，包含时间、半年、目标、各指标合计 / 调整后 / 仅显著，以及每个毕业实验的贡献。下次运行会对比上一条同半年的记录，显示变化和新增毕业实验数。
 - 每次运行都会查询 Statsig，大约 40 秒。

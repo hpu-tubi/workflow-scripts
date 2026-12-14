@@ -8,7 +8,8 @@
 #   hp-ninjia -n       # dry-run, 只列出不删除
 #   hp-ninjia watch .. # 监听我的 PR 状态 (转发给 pr-watch, 参数见 hp-ninjia watch -h)
 #   hp-ninjia exp ..   # 查看 statsig 实验 (我和同事的, 转发给 exp-watch, 参数见 hp-ninjia exp -h)
-#   hp-ninjia trackExpProgress .. # 记录当前 half 毕业实验的预估全站影响, 对照目标看进度 (参数见 -h)
+#   hp-ninjia trackExpProgress .. # 记录我进行中实验的结果进度, 对比上次的变化 (参数见 -h)
+#   hp-ninjia trackExpGraduate .. # 记录当前 half 毕业实验的成绩汇总, 对照目标看进度 (参数见 -h)
 #   hp-ninjia -h       # 帮助
 
 set -euo pipefail
@@ -27,6 +28,11 @@ if [[ "${1:-}" == "watch" ]]; then
   exec "$script_dir/pr-watch" "$@"
 fi
 
+if [[ "${1:-}" == "trackExpGraduate" ]]; then
+  shift
+  exec "$script_dir/track-exp-graduate" "$@"
+fi
+
 if [[ "${1:-}" == "trackExpProgress" ]]; then
   shift
   exec "$script_dir/track-exp-progress" "$@"
@@ -41,7 +47,7 @@ assume_yes=0
 dry_run=0
 
 usage() {
-  sed -n '2,12p' "$src" | sed 's/^# \{0,1\}//'
+  sed -n '2,13p' "$src" | sed 's/^# \{0,1\}//'
 }
 
 while getopts "ynh" opt; do

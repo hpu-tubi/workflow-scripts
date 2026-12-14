@@ -112,9 +112,9 @@ if [[ -n "$half" && "$half" != "all" ]]; then
   range_note=", 区间: $half $d_from ~ $d_to"
 fi
 
-emit_json() { # rows_tsv_file
-  jq -R -s --arg half "$half" --arg from "$d_from" --arg to "$d_to" --argjson n "$count" '
-    { half: $half, from: $from, to: $to, experiments: $n,
+emit_json() { # rows_tsv_file results_jsonl_file
+  jq -R -s --slurpfile res "$2" --arg half "$half" --arg from "$d_from" --arg to "$d_to" --argjson n "$count" '
+    { half: $half, from: $from, to: $to, experiments: $n, results: $res,
       rows: [ split("\n")[] | select(length > 0) | split("\t")
               | {exp: .[0], ng: (.[1] | tonumber), metric: .[2], impact: (.[3] | tonumber),
                  p: (.[4] | tonumber), alpha: (.[5] | tonumber)} ] }' "$1" >&3
@@ -209,7 +209,7 @@ fi
 
 count=$(jq 'length' <<<"$filtered")
 if [[ "$count" -eq 0 ]]; then
-  if [[ $summary_json -eq 1 ]]; then emit_json /dev/null; fi
+  if [[ $summary_json -eq 1 ]]; then emit_json /dev/null /dev/null; fi
   echo "没有符合条件的实验 (状态=$status, 范围: $scope$range_note)。"
   exit 0
 fi
@@ -271,7 +271,9 @@ else
 fi
 
 summary_file="$work/summary.tsv"
+results_file="$work/results.jsonl"
 : >"$summary_file"
+: >"$results_file"
 echo "共 $count 个实验 (状态=$status, 范围: $scope$range_note), 结果为各组 vs Control:"
 
 while IFS= read -r exp; do
@@ -327,6 +329,17 @@ while IFS= read -r exp; do
           | "    \(if .kind == "secondary" then "· " else "" end)\(.metricName // .metricID)\t\(.percentChange | pct)\t[\(.percentConfidenceInterval.lower | pct), \(.percentConfidenceInterval.upper | pct)]\tp=\(.pValue | if . == null then "-" else r3 end)\t\(verdict)" )
       ' "$f" \
       | { IFS= read -r line1; echo "$line1"; column -t -s $'\t'; }
+    # 记录完整结果 (供 trackExpProgress 使用): 每个实验组一行 JSON
+    jq -c --arg e "$eid" --arg g "$gid" --arg gn "$gname" --argjson st "$(jq '.startTime // null' <<<"$exp")" \
+      --arg status "$(jq -r '.status // ""' <<<"$exp")" '
+      {exp: $e, status: $status, start: $st, group: $g, groupName: $gn, ds: .data.ds,
+       testUnits: ([.data.primaryMetrics[].testUnits | select(. != null)] | max),
+       controlUnits: ([.data.primaryMetrics[].controlUnits | select(. != null)] | max),
+       metrics: [.data.primaryMetrics[] | {name: (.metricName // .metricID), pct: .percentChange,
+                 lo: .percentConfidenceInterval.lower, hi: .percentConfidenceInterval.upper,
+                 p: .pValue, alpha: (.adjustedAlpha // 0.05), dir: .directionality,
+                 impact: .projectedRelativeToplineImpact, controlMean: .controlMean}]}' \
+      "$f" >>"$results_file" 2>/dev/null || true
     # 记录进汇总: 实验, 组数, 指标, 预估全站影响, p, α
     jq -r --arg e "$eid" --arg ng "$ngroups" '.data.primaryMetrics[]?
       | select(.projectedRelativeToplineImpact != null)
@@ -335,7 +348,7 @@ while IFS= read -r exp; do
   done <<<"$groups"
 done < <(jq -c '.[]' <<<"$filtered")
 
-if [[ $summary_json -eq 1 ]]; then emit_json "$summary_file"; fi
+if [[ $summary_json -eq 1 ]]; then emit_json "$summary_file" "$results_file"; fi
 
 # ---- 汇总: 各指标预估全站影响 (projectedRelativeToplineImpact, 已是百分比单位) 的合计 ----
 # 毕业实验每个只有一个发布组; 其他模式下只统计只有 1 个实验组的实验, 避免多个组重复累加
