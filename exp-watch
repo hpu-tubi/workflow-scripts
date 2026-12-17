@@ -112,9 +112,10 @@ if [[ -n "$half" && "$half" != "all" ]]; then
   range_note=", 区间: $half $d_from ~ $d_to"
 fi
 
+created_json=null
 emit_json() { # rows_tsv_file results_jsonl_file
-  jq -R -s --slurpfile res "$2" --arg half "$half" --arg from "$d_from" --arg to "$d_to" --argjson n "$count" '
-    { half: $half, from: $from, to: $to, experiments: $n, results: $res,
+  jq -R -s --argjson created "$created_json" --slurpfile res "$2" --arg half "$half" --arg from "$d_from" --arg to "$d_to" --argjson n "$count" '
+    { half: $half, from: $from, to: $to, experiments: $n, created: $created, results: $res,
       rows: [ split("\n")[] | select(length > 0) | split("\t")
               | {exp: .[0], ng: (.[1] | tonumber), metric: .[2], impact: (.[3] | tonumber),
                  p: (.[4] | tonumber), alpha: (.[5] | tonumber)} ] }' "$1" >&3
@@ -201,6 +202,19 @@ filtered=$(jq \
   ] | sort_by(if $grad == 1 then (.decisionTime // 0) else (.lastModifiedTime // 0) end) | reverse
     | if $limit > 0 then .[:$limit] else . end
 ' <<<"$all")
+
+# -S 且指定了半年区间: 统计该区间内我创建的实验总数 (不分状态, 按 createdTime), 用于 win rate
+if [[ $summary_json -eq 1 && "$from_ts" != "0" ]]; then
+  created_json=$(jq --argjson users "$users_json" --argjson from "$from_ts" --argjson to "$to_ts" '
+    def lc: ascii_downcase;
+    [ .[]
+      | select(($users | length) == 0 or
+               ((((.creatorEmail // "") + " " + (.creatorName // "")) | lc) as $c
+                | any($users[]; . as $u | $c | contains($u | lc))))
+      | select(((.createdTime // 0) / 1000) as $t | $t >= $from and $t <= $to) ]
+    | { total: length,
+        by_status: (group_by(.status // "unknown") | map({key: (.[0].status // "unknown"), value: length}) | from_entries) }' <<<"$all")
+fi
 
 if [[ $raw -eq 1 ]]; then
   echo "$filtered"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# trackExpGraduate: 记录我当前半年 (half) 毕业实验的预估全站影响合计, 对照目标显示进度
+# trackExpGraduate: 记录我当前半年 (half) 毕业实验的成绩: 预估全站影响合计 (对照目标) 和 win rate
 #   指标: tvt / revenue_unbudgeted 的 projectedRelativeToplineImpact (百分比单位) 之和
 #
 # 用法 (通过 hp-ninjia 调用):
@@ -11,6 +11,7 @@
 #   hp-ninjia trackExpGraduate -l         # 列出当前半年的历史记录 (不查询 Statsig)
 #   hp-ninjia trackExpGraduate -h         # 帮助
 #
+# win rate = 本 half 毕业实验数 (按决策时间) / 本 half 创建的实验总数 (按创建时间, 不分状态)。
 # 进度按"合计" (各毕业实验直接相加, 不论是否显著) 计算, 与 exp-watch 汇总口径一致;
 # "调整后"和"仅显著"仅作参考。
 # 目标也可用环境变量 TRACK_GOAL_TVT / TRACK_GOAL_REVENUE 设置默认值。
@@ -33,7 +34,7 @@ half=""
 record=1
 list_only=0
 
-usage() { sed -n '2,17p' "$src" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,19p' "$src" | sed 's/^# \{0,1\}//'; }
 
 while getopts "H:t:r:nlh" opt; do
   case "$opt" in
@@ -61,7 +62,8 @@ if [[ $list_only -eq 1 ]]; then
   [[ -s "$hist_file" ]] || { echo "还没有记录 ($hist_file)。"; exit 0; }
   jq -r --arg h "$half" 'select($h == "" or .half == $h)
     | [.time, .half, "\(.experiments) 个实验",
-       "tvt \(.totals.tvt // 0)%/\(.goals.tvt)%", "revenue \(.totals.revenue_unbudgeted // 0)%/\(.goals.revenue_unbudgeted)%"] | @tsv' \
+       "tvt \(.totals.tvt // 0)%/\(.goals.tvt)%", "revenue \(.totals.revenue_unbudgeted // 0)%/\(.goals.revenue_unbudgeted)%",
+       "win rate \(if .winRate != null then "\(.winRate)%" else "-" end)"] | @tsv' \
     "$hist_file" | column -t -s $'\t'
   exit 0
 fi
@@ -82,7 +84,8 @@ report=$(jq --argjson gt "$goal_tvt" --argjson gr "$goal_rev" '
         adjusted: (($r | map(.impact * (1 - .p)) | add // 0) | r3),
         significant: (($r | map(select(.p < .alpha) | .impact) | add // 0) | r3),
         top: (if ($r | length) > 0 then ($r | max_by(.impact | fabs) | {exp, impact: (.impact | r3)}) else null end) };
-  { half, from, to, experiments,
+  { half, from, to, experiments, created: (.created // null),
+    winRate: (if (.created.total // 0) > 0 then ((.experiments / .created.total * 10000 | round) / 100) else null end),
     metrics: { tvt: agg("tvt"; $gt), revenue_unbudgeted: agg("revenue_unbudgeted"; $gr) },
     items: ([.rows[] | select(.metric == "tvt" or .metric == "revenue_unbudgeted")]
             | group_by(.exp) | map({exp: .[0].exp, tvt: ((map(select(.metric == "tvt") | .impact) | add // 0) | r3),
@@ -127,6 +130,24 @@ for m in tvt revenue_unbudgeted; do
   printf '  %s%-20s 参考: 调整后 %+.3f%% · 仅显著 %+.3f%% · %d/%d 个实验有数据%s\n' "$D" "" "$adj" "$sig" "$n" "$nexp" "$N"
 done
 
+# ---- win rate ----
+created_total=$(jq -r '.created.total // 0' <<<"$report")
+if [[ "$created_total" -gt 0 ]]; then
+  wr=$(jq -r '.winRate' <<<"$report")
+  printf '  %-20s %s%s%%%s  (%s 毕业 / %s 创建)\n' "win rate" "$B" "$wr" "$N" "$nexp" "$created_total"
+  breakdown=$(jq -r '.created.by_status
+    | [ (if .decision_made then "已决策 \(.decision_made)" else empty end),
+        (if .experiment_stopped then "已停止 \(.experiment_stopped)" else empty end),
+        (if .abandoned then "已放弃 \(.abandoned)" else empty end),
+        (if .active then "进行中 \(.active)" else empty end),
+        (if .setup then "未开始 \(.setup)" else empty end),
+        (if .archived then "已归档 \(.archived)" else empty end) ] | join(" · ")' <<<"$report")
+  printf '  %s%-20s 本 half 创建的 %s 个: %s%s\n' "$D" "" "$created_total" "$breakdown" "$N"
+  printf '  %s%-20s 毕业按决策时间、创建按创建时间落在本 half 内统计, 两者不一定是同一批实验%s\n' "$D" "" "$N"
+else
+  printf '  %-20s %s-%s  (本 half 没有创建实验)\n' "win rate" "$D" "$N"
+fi
+
 echo
 top_line() { jq -r --arg m "$1" '.metrics[$m].top | if . == null then empty else "  · \($m) 最大单项: \(.exp) \(if .impact >= 0 then "+" else "" end)\(.impact)%" end' <<<"$report"; }
 top_line tvt; top_line revenue_unbudgeted
@@ -137,7 +158,8 @@ if [[ "$prev" != "null" ]]; then
   delta=$(jq -r --argjson cur "$report" '
     def d($m): (($cur.metrics[$m].total) - (.totals[$m] // 0)) * 1000 | round / 1000;
     def sg: if . >= 0 then "+\(.)" else "\(.)" end;
-    "tvt \(d("tvt") | sg)% · revenue_unbudgeted \(d("revenue_unbudgeted") | sg)%"' <<<"$prev")
+    "tvt \(d("tvt") | sg)% · revenue_unbudgeted \(d("revenue_unbudgeted") | sg)%"
+    + (if .winRate != null and $cur.winRate != null then " · win rate \((($cur.winRate - .winRate) * 100 | round / 100) | sg)%" else "" end)' <<<"$prev")
   new_exps=$(jq -r --argjson cur "$report" '($cur.items | map(.exp)) - (.experiments_list // []) | length' <<<"$prev")
   echo
   echo "较上次记录 ($prev_time): $delta · 新增毕业实验 $new_exps 个"
@@ -151,6 +173,7 @@ if [[ $record -eq 1 ]]; then
   mkdir -p "$hist_dir"
   jq -c -n --argjson r "$report" --arg t "$(date '+%Y-%m-%d %H:%M')" '
     { time: $t, half: $r.half, from: $r.from, to: $r.to, experiments: $r.experiments,
+      created: $r.created, winRate: $r.winRate,
       goals: { tvt: $r.metrics.tvt.goal, revenue_unbudgeted: $r.metrics.revenue_unbudgeted.goal },
       totals: { tvt: $r.metrics.tvt.total, revenue_unbudgeted: $r.metrics.revenue_unbudgeted.total },
       adjusted: { tvt: $r.metrics.tvt.adjusted, revenue_unbudgeted: $r.metrics.revenue_unbudgeted.adjusted },
